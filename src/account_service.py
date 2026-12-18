@@ -1,6 +1,6 @@
 import sqlite3
 
-from src.models import BranchStatus, InsufficientFundsError
+from src.models import BranchStatus, HangingTransactionError, InsufficientFundsError
 from src.tx_store import BranchTxStore
 
 
@@ -41,6 +41,15 @@ class AccountService:
         return {"balance": row[0], "frozen": row[1]}
 
     def try_freeze(self, xid: str, branch_id: str, user_id: str, amount: int) -> None:
+        status = self.tx_store.get_status(xid, branch_id)
+        if status == BranchStatus.CANCELLED:
+            raise HangingTransactionError(
+                f"Branch {xid}/{branch_id} already cancelled; delayed Try rejected"
+            )
+        if status is not None:
+            # Duplicate Try (or Try after Confirm): idempotent no-op.
+            return
+
         account = self.get_account(user_id)
         if account["balance"] < amount:
             raise InsufficientFundsError(
@@ -54,6 +63,11 @@ class AccountService:
         self.tx_store.set_status(xid, branch_id, BranchStatus.TRYING)
 
     def confirm(self, xid: str, branch_id: str, user_id: str, amount: int) -> None:
+        status = self.tx_store.get_status(xid, branch_id)
+        if status != BranchStatus.TRYING:
+            # Confirmed is idempotent; empty/cancelled Confirm must not mutate funds.
+            return
+
         self.conn.execute(
             "UPDATE accounts SET frozen = frozen - ? WHERE user_id = ?",
             (amount, user_id),
@@ -61,6 +75,18 @@ class AccountService:
         self.tx_store.set_status(xid, branch_id, BranchStatus.CONFIRMED)
 
     def cancel(self, xid: str, branch_id: str, user_id: str, amount: int) -> None:
+        status = self.tx_store.get_status(xid, branch_id)
+        if status == BranchStatus.CANCELLED:
+            # Duplicate Cancel: idempotent no-op.
+            return
+        if status is None:
+            # Empty rollback: persist tombstone without touching business state.
+            self.tx_store.set_status(xid, branch_id, BranchStatus.CANCELLED)
+            return
+        if status == BranchStatus.CONFIRMED:
+            # Cancel after Confirm must not reverse committed funds.
+            return
+
         self.conn.execute(
             "UPDATE accounts SET frozen = frozen - ?, balance = balance + ? WHERE user_id = ?",
             (amount, amount, user_id),
